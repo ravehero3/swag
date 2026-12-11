@@ -8,6 +8,7 @@
   "scripts": {
     "dev": "node_modules/.bin/tsx server/src/index.ts",
     "build": "vite build && node build-server.mjs",
+    "test:order-payments": "tsx --test server/src/lib/orderPayments.test.ts",
     "seed-admin": "npx tsx server/src/seed-admin.ts",
     "start": "node dist/index.cjs",
     "db:push": "drizzle-kit push"

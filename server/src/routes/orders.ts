@@ -1,4 +1,5 @@
 import { Router, Request, Response } from "express";
+import { randomUUID } from "node:crypto";
 import { pool } from "../db.js";
 import { requireAuth, requireAdmin } from "../middleware/auth.js";
 import { sendContractEmail, sendBankTransferInstructionsEmail } from "../email.js";
@@ -8,6 +9,14 @@ import {
 } from "../lib/contracts.js";
 import { calculateOrderTotal, orderQualifiesForLicence } from "../lib/pricing.js";
 import { onOrderCompleted, onFreebieDownloaded } from "../lib/marketing/hooks.js";
+import {
+  createReservedPayment,
+  getExistingPaymentAction,
+  isGoPayPaymentForOrder,
+  isRetryOwner,
+  type GoPayPaymentStatus,
+  type PaymentCreationReservation,
+} from "../lib/orderPayments.js";
 
 export const BANK_TRANSFER_DETAILS = {
   accountNumber: "2845557133/0800",
@@ -79,6 +88,63 @@ async function notifyOrderCompletedForMarketing(orderId: number): Promise<void> 
   } catch (e) {
     console.error(`[Marketing] notifyOrderCompletedForMarketing failed for order ${orderId}:`, e);
   }
+}
+
+const paymentCreationReservation: PaymentCreationReservation = {
+  async reserve({ orderId, expectedPaymentId, expectedStatus, token, orderNumber }) {
+    const result = await pool.query(
+      `UPDATE orders
+       SET gopay_payment_creation_token = $1, gopay_payment_creation_order_number = $2
+       WHERE id = $3
+         AND gopay_payment_creation_token IS NULL
+         AND gopay_payment_id IS NOT DISTINCT FROM $4
+         AND status = $5
+       RETURNING id`,
+      [token, orderNumber, orderId, expectedPaymentId, expectedStatus]
+    );
+    return result.rows.length > 0;
+  },
+  async complete({ orderId, expectedPaymentId, expectedStatus, token, orderNumber, paymentId }) {
+    const result = await pool.query(
+      `UPDATE orders
+       SET gopay_payment_id = $1, gopay_payment_order_number = $2,
+           gopay_payment_creation_token = NULL, gopay_payment_creation_order_number = NULL,
+           status = 'pending'
+       WHERE id = $3 AND gopay_payment_creation_token = $4
+         AND gopay_payment_id IS NOT DISTINCT FROM $5
+         AND status = $6
+       RETURNING id`,
+      [paymentId, orderNumber, orderId, token, expectedPaymentId, expectedStatus]
+    );
+    return result.rows.length > 0;
+  },
+  async release({ orderId, token }) {
+    await pool.query(
+      `UPDATE orders
+       SET gopay_payment_creation_token = NULL, gopay_payment_creation_order_number = NULL
+       WHERE id = $1 AND gopay_payment_creation_token = $2`,
+      [orderId, token]
+    );
+  },
+};
+
+async function completeOrderFromGoPay(orderId: number, paymentId: string | number): Promise<boolean> {
+  const result = await pool.query(
+    `UPDATE orders SET status = 'completed'
+     WHERE id = $1 AND gopay_payment_id = $2 AND status NOT IN ('completed', 'paid')
+     RETURNING id`,
+    [orderId, paymentId]
+  );
+  if (result.rows.length === 0) return false;
+
+  try {
+    await sendContractEmail(orderId);
+  } catch (error) {
+    console.error("[GoPay] Contract email error:", error);
+  }
+  markExclusiveSoldForOrder(orderId).catch(() => {});
+  notifyOrderCompletedForMarketing(orderId).catch(() => {});
+  return true;
 }
 
 const router = Router();
@@ -299,23 +365,36 @@ router.post("/", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/:id/pay", async (req: Request, res: Response) => {
+async function handleGoPayPayment(req: Request, res: Response, retry: boolean) {
   try {
     const orderId = parseInt(req.params.id, 10);
+    if (isNaN(orderId)) return res.status(400).json({ error: "Invalid order ID" });
     const userId = req.session?.userId || null;
 
-    const orderResult = userId
+    if (retry && userId === null) {
+      return res.status(401).json({ error: "Přihlášení vyžadováno" });
+    }
+
+    const orderResult = retry
       ? await pool.query("SELECT * FROM orders WHERE id = $1 AND user_id = $2", [orderId, userId])
-      : await pool.query("SELECT * FROM orders WHERE id = $1 AND user_id IS NULL", [orderId]);
+      : userId
+        ? await pool.query("SELECT * FROM orders WHERE id = $1 AND user_id = $2", [orderId, userId])
+        : await pool.query("SELECT * FROM orders WHERE id = $1 AND user_id IS NULL", [orderId]);
 
     if (orderResult.rows.length === 0) {
       return res.status(404).json({ error: "Objednávka nenalezena" });
     }
 
     const order = orderResult.rows[0];
+    if (retry && !isRetryOwner(order.user_id, userId)) {
+      return res.status(404).json({ error: "Objednávka nenalezena" });
+    }
 
     if (order.status === "completed" || order.status === "paid") {
       return res.status(400).json({ error: "Objednávka je již zaplacena" });
+    }
+    if (retry && Number(order.total) <= 0) {
+      return res.status(400).json({ error: "Tuto objednávku nelze znovu zaplatit" });
     }
 
     const clientId = process.env.GOPAY_CLIENT_ID;
@@ -330,8 +409,34 @@ router.post("/:id/pay", async (req: Request, res: Response) => {
 
     const { GoPay } = await import("../lib/gopay.js");
     const isSandbox = process.env.GOPAY_SANDBOX === "true" || process.env.NODE_ENV !== "production";
-    console.log(`[GoPay] mode=${isSandbox ? "SANDBOX" : "PRODUCTION"} NODE_ENV=${process.env.NODE_ENV} GOPAY_SANDBOX=${process.env.GOPAY_SANDBOX}`);
     const gopay = new GoPay(clientId, clientSecret, isSandbox);
+
+    if (order.gopay_payment_creation_token) {
+      return res.status(409).json({ error: "Vytváření platby již probíhá. Zkuste to prosím za chvíli." });
+    }
+
+    if (order.gopay_payment_id) {
+      const currentStatus = await gopay.getStatus(order.gopay_payment_id) as GoPayPaymentStatus;
+      if (!isGoPayPaymentForOrder(order, order.gopay_payment_id, currentStatus, Number(goId))) {
+        console.error(`[GoPay] Refusing unverified payment for order ${orderId}`);
+        return res.status(409).json({ error: "Stávající platbu se nepodařilo bezpečně ověřit." });
+      }
+
+      const action = getExistingPaymentAction(currentStatus.state);
+      if (action === "paid") {
+        await completeOrderFromGoPay(orderId, order.gopay_payment_id);
+        return res.status(400).json({ error: "Objednávka je již zaplacena" });
+      }
+      if (action === "reuse") {
+        if (typeof currentStatus.gw_url !== "string" || !currentStatus.gw_url) {
+          return res.status(409).json({ error: "Aktivní platba již existuje, ale odkaz GoPay není dostupný." });
+        }
+        return res.json({ gw_url: currentStatus.gw_url, payment_id: order.gopay_payment_id });
+      }
+      if (action !== "retry") {
+        return res.status(409).json({ error: "Stávající platbu nelze opakovat." });
+      }
+    }
 
     const items: Array<{ name: string; amount: number; count: number }> = [];
     if (Array.isArray(order.items)) {
@@ -348,114 +453,45 @@ router.post("/:id/pay", async (req: Request, res: Response) => {
       target: { type: "ACCOUNT", goid: parseInt(goId, 10) },
       amount: Math.round(Number(order.total) * 100),
       currency: "CZK",
-      order_number: String(order.id),
+      order_number: order.gopay_payment_id
+        ? `${order.id}-r${Date.now()}-${randomUUID().slice(0, 8)}`
+        : String(order.id),
       order_description: `Objednávka #${order.id}`,
       items,
       lang: "CS",
     };
 
-    const payment = await createGoPayPayment(gopay, basePaymentData, order.id);
-
-    if (payment && typeof payment === "object" && payment.gw_url) {
-      if (payment.id) {
-        await pool.query("UPDATE orders SET gopay_payment_id = $1 WHERE id = $2", [payment.id, order.id]);
-      }
-      return res.json({ gw_url: payment.gw_url, payment_id: payment.id });
+    const creation = await createReservedPayment(paymentCreationReservation, {
+      orderId: order.id,
+      expectedPaymentId: order.gopay_payment_id ?? null,
+      expectedStatus: order.status,
+      orderNumber: basePaymentData.order_number,
+      create: () => createGoPayPayment(gopay, basePaymentData, order.id),
+    });
+    if (creation.kind === "busy") {
+      return res.status(409).json({ error: "Vytváření platby již probíhá. Zkuste to prosím za chvíli." });
     }
-
-    const detail = typeof payment === "string" ? payment : JSON.stringify(payment);
-    console.error("[GoPay] Payment creation failed. Response:", detail);
-    return res.status(500).json({ error: "Nepodařilo se vytvořit platbu. Zkuste to prosím znovu.", gopayDetail: detail });
+    if (creation.kind === "failed") {
+      console.error("[GoPay] Payment creation failed:", creation.error);
+      return res.status(502).json({ error: "Nepodařilo se vytvořit platbu." });
+    }
+    if (creation.kind === "indeterminate" || creation.kind === "unbound") {
+      console.error(`[GoPay] Payment creation outcome is uncertain for order ${order.id}: ${creation.kind}`);
+      return res.status(502).json({ error: "Výsledek vytvoření platby se ověřuje. Nezadávejte platbu znovu." });
+    }
+    if (typeof creation.payment.gw_url !== "string" || !creation.payment.gw_url) {
+      return res.status(502).json({ error: "Platba byla vytvořena, ale odkaz GoPay není dostupný." });
+    }
+    return res.json({ gw_url: creation.payment.gw_url, payment_id: creation.payment.id });
   } catch (error) {
     console.error("GoPay payment error:", error);
-    res.status(500).json({ error: "Chyba při vytváření platby" });
+    return res.status(500).json({ error: "Chyba při vytváření platby" });
   }
-});
+}
 
-// Allow customer to retry payment on a cancelled/failed order.
-// Resets the order to pending, clears the old GoPay payment ID, and creates
-// a fresh GoPay payment. Uses a suffixed order_number so GoPay accepts it.
-router.post("/:id/retry-payment", async (req: Request, res: Response) => {
-  try {
-    const orderId = parseInt(req.params.id, 10);
-    if (isNaN(orderId)) return res.status(400).json({ error: "Invalid order ID" });
+router.post("/:id/pay", (req: Request, res: Response) => handleGoPayPayment(req, res, false));
 
-    const orderResult = await pool.query("SELECT * FROM orders WHERE id = $1", [orderId]);
-    if (orderResult.rows.length === 0) {
-      return res.status(404).json({ error: "Objednávka nenalezena" });
-    }
-
-    const order = orderResult.rows[0];
-
-    if (order.status === "completed" || order.status === "paid") {
-      return res.status(400).json({ error: "Objednávka je již zaplacena" });
-    }
-
-    if (Number(order.total) <= 0) {
-      return res.status(400).json({ error: "Tuto objednávku nelze znovu zaplatit" });
-    }
-
-    const clientId = process.env.GOPAY_CLIENT_ID;
-    const clientSecret = process.env.GOPAY_CLIENT_SECRET;
-    const goId = process.env.GOPAY_GOID;
-
-    if (!clientId || !clientSecret || !goId) {
-      return res.status(503).json({ error: "Platební brána není nakonfigurována." });
-    }
-
-    // Reset order back to pending before creating a new payment
-    await pool.query(
-      "UPDATE orders SET status = 'pending', gopay_payment_id = NULL WHERE id = $1",
-      [orderId]
-    );
-
-    const { GoPay } = await import("../lib/gopay.js");
-    const isSandbox = process.env.GOPAY_SANDBOX === "true" || process.env.NODE_ENV !== "production";
-    const gopay = new GoPay(clientId, clientSecret, isSandbox);
-
-    const items: Array<{ name: string; amount: number; count: number }> = [];
-    if (Array.isArray(order.items)) {
-      for (const item of order.items) {
-        items.push({ name: item.title || "Produkt", amount: Math.round(Number(item.price) * 100), count: 1 });
-      }
-    }
-    if (items.length === 0) {
-      items.push({ name: `Objednávka #${order.id}`, amount: Math.round(Number(order.total) * 100), count: 1 });
-    }
-
-    // Suffix order_number with timestamp so GoPay doesn't reject it as a duplicate
-    const retryOrderNumber = `${order.id}-r${Date.now()}`;
-
-    const basePaymentData = {
-      payer: { contact: { email: order.email } },
-      target: { type: "ACCOUNT", goid: parseInt(goId, 10) },
-      amount: Math.round(Number(order.total) * 100),
-      currency: "CZK",
-      order_number: retryOrderNumber,
-      order_description: `Objednávka #${order.id} (opakovaná platba)`,
-      items,
-      lang: "CS",
-    };
-
-    const payment = await createGoPayPayment(gopay, basePaymentData, order.id);
-    console.log(`[GoPay] retry-payment order=${orderId} response:`, JSON.stringify(payment));
-
-    if (payment && typeof payment === "object" && payment.gw_url) {
-      if (payment.id) {
-        await pool.query("UPDATE orders SET gopay_payment_id = $1 WHERE id = $2", [payment.id, order.id]);
-      }
-      return res.json({ gw_url: payment.gw_url, payment_id: payment.id });
-    }
-
-    const detail = typeof payment === "string" ? payment : JSON.stringify(payment);
-    console.error("[GoPay] retry-payment failed. Response:", detail);
-    await pool.query("UPDATE orders SET status = 'cancelled' WHERE id = $1", [orderId]);
-    return res.status(500).json({ error: "Nepodařilo se znovu vytvořit platbu.", gopayDetail: detail });
-  } catch (error) {
-    console.error("retry-payment error:", error);
-    res.status(500).json({ error: "Chyba při opakování platby" });
-  }
-});
+router.post("/:id/retry-payment", requireAuth, (req: Request, res: Response) => handleGoPayPayment(req, res, true));
 
 router.post("/:id/bank-transfer", async (req: Request, res: Response) => {
   try {
@@ -580,7 +616,7 @@ router.post("/:id/check-payment", async (req: Request, res: Response) => {
     if (isNaN(orderId)) return res.status(400).json({ error: "Invalid order ID" });
 
     const result = await pool.query(
-      "SELECT id, status, gopay_payment_id FROM orders WHERE id = $1",
+      "SELECT id, status, total, gopay_payment_id, gopay_payment_order_number FROM orders WHERE id = $1",
       [orderId]
     );
     if (result.rows.length === 0) return res.status(404).json({ error: "Objednávka nenalezena" });
@@ -599,8 +635,9 @@ router.post("/:id/check-payment", async (req: Request, res: Response) => {
 
     const clientId = process.env.GOPAY_CLIENT_ID;
     const clientSecret = process.env.GOPAY_CLIENT_SECRET;
+    const goId = process.env.GOPAY_GOID;
 
-    if (!clientId || !clientSecret) {
+    if (!clientId || !clientSecret || !goId) {
       return res.json({ status: order.status, source: "db", note: "gopay_not_configured" });
     }
 
@@ -608,11 +645,15 @@ router.post("/:id/check-payment", async (req: Request, res: Response) => {
     const isSandbox = process.env.GOPAY_SANDBOX === "true" || process.env.NODE_ENV !== "production";
     const gopay = new GoPay(clientId, clientSecret, isSandbox);
 
-    const gopayStatus = await gopay.getStatus(order.gopay_payment_id);
+    const gopayStatus = await gopay.getStatus(order.gopay_payment_id) as GoPayPaymentStatus;
     console.log(`[GoPay] check-payment order=${orderId} payment=${order.gopay_payment_id} state=${gopayStatus?.state}`);
 
     if (!gopayStatus || typeof gopayStatus !== "object") {
       return res.json({ status: order.status, source: "db", note: "gopay_query_failed" });
+    }
+    if (!isGoPayPaymentForOrder(order, order.gopay_payment_id, gopayStatus, Number(goId))) {
+      console.error(`[GoPay] Refusing unverified status for order ${orderId}`);
+      return res.status(409).json({ status: order.status, note: "payment_verification_failed" });
     }
 
     // Map GoPay states to our order status
@@ -628,16 +669,22 @@ router.post("/:id/check-payment", async (req: Request, res: Response) => {
     }
 
     if (newStatus && newStatus !== order.status && newStatus !== "pending") {
-      await pool.query("UPDATE orders SET status = $1 WHERE id = $2", [newStatus, orderId]);
+      const updated = await pool.query(
+        `UPDATE orders SET status = $1
+         WHERE id = $2 AND gopay_payment_id = $3 AND status NOT IN ('completed', 'paid')
+           AND gopay_payment_creation_token IS NULL
+         RETURNING id`,
+        [newStatus, orderId, order.gopay_payment_id]
+      );
+      if (updated.rows.length === 0) {
+        return res.json({ status: order.status, source: "db" });
+      }
       console.log(`[GoPay] check-payment updated order=${orderId} to status=${newStatus}`);
 
       if (newStatus === "completed") {
-        try {
-          const { sendContractEmail } = await import("../email.js");
-          await sendContractEmail(orderId);
-        } catch (err) {
+        await sendContractEmail(orderId).catch((err) => {
           console.error("[GoPay] check-payment email error:", err);
-        }
+        });
         markExclusiveSoldForOrder(orderId).catch(() => {});
         notifyOrderCompletedForMarketing(orderId).catch(() => {});
       }
@@ -654,40 +701,8 @@ router.post("/:id/check-payment", async (req: Request, res: Response) => {
   }
 });
 
-router.post("/:id/notify", async (req: Request, res: Response) => {
-  try {
-    const orderId = parseInt(req.params.id, 10);
-    const { id: paymentId } = req.body;
-
-    const clientId = process.env.GOPAY_CLIENT_ID;
-    const clientSecret = process.env.GOPAY_CLIENT_SECRET;
-
-    if (clientId && clientSecret) {
-      const { GoPay } = await import("../lib/gopay.js");
-      const isSandbox = process.env.NODE_ENV !== "production";
-      const gopay = new GoPay(clientId, clientSecret, isSandbox);
-      const status = await gopay.getStatus(paymentId);
-
-      if (status && status.state === "PAID") {
-        await pool.query(
-          "UPDATE orders SET status = 'completed' WHERE id = $1",
-          [orderId]
-        );
-        try {
-          await sendContractEmail(orderId);
-        } catch (err) {
-          console.error("[Email] Contract email error:", err);
-        }
-        markExclusiveSoldForOrder(orderId).catch(() => {});
-        notifyOrderCompletedForMarketing(orderId).catch(() => {});
-      }
-    }
-
-    res.status(200).send("OK");
-  } catch (error) {
-    console.error("GoPay notify error:", error);
-    res.status(200).send("OK");
-  }
+router.post("/:id/notify", (_req: Request, res: Response) => {
+  res.status(410).json({ error: "Tento GoPay notifikační endpoint již není podporován." });
 });
 
 router.delete("/:id/cancel", requireAuth, async (req: Request, res: Response) => {
@@ -710,7 +725,16 @@ router.delete("/:id/cancel", requireAuth, async (req: Request, res: Response) =>
       return res.status(400).json({ error: "Tuto objednávku nelze zrušit — již byla zaplacena nebo zpracována." });
     }
 
-    await pool.query("UPDATE orders SET status = 'cancelled' WHERE id = $1", [orderId]);
+    const cancelled = await pool.query(
+      `UPDATE orders SET status = 'cancelled'
+       WHERE id = $1 AND user_id = $2 AND gopay_payment_creation_token IS NULL
+         AND status IN ('pending', 'awaiting_payment')
+       RETURNING id`,
+      [orderId, req.session.userId]
+    );
+    if (cancelled.rows.length === 0) {
+      return res.status(409).json({ error: "Objednávku nelze zrušit, protože se právě zpracovává platba." });
+    }
     res.json({ success: true });
   } catch (error) {
     console.error("Cancel order error:", error);
@@ -722,11 +746,15 @@ router.put("/:id/status", requireAdmin, async (req: Request, res: Response) => {
   try {
     const { status } = req.body;
     const result = await pool.query(
-      "UPDATE orders SET status = $1 WHERE id = $2 RETURNING *",
+      "UPDATE orders SET status = $1 WHERE id = $2 AND gopay_payment_creation_token IS NULL RETURNING *",
       [status, req.params.id]
     );
     const updatedOrder = result.rows[0];
-    if (!updatedOrder) return res.status(404).json({ error: "Objednávka nenalezena" });
+    if (!updatedOrder) {
+      const exists = await pool.query("SELECT id FROM orders WHERE id = $1", [req.params.id]);
+      if (exists.rows.length === 0) return res.status(404).json({ error: "Objednávka nenalezena" });
+      return res.status(409).json({ error: "Objednávka se právě zpracovává." });
+    }
     if (status === "completed" || status === "paid") {
       try {
         await sendContractEmail(updatedOrder.id);

@@ -23,6 +23,7 @@ import { requireAuth, requireAdmin } from "./middleware/auth.js";
 import bcrypt from "bcryptjs";
 import { configureBucketCors, STORAGE_BUCKETS } from "./lib/storage.js";
 import { computeWaveformFromUrl } from "./lib/waveform.js";
+import { isGoPayPaymentForOrder, type GoPayPaymentStatus } from "./lib/orderPayments.js";
 import { sendBankTransferReminderEmail, sendWelcomeEmail, sendAbandonedCheckoutEmail } from "./email.js";
 import fs from "fs";
 import {
@@ -288,10 +289,11 @@ app.post("/payment/notify", async (req: any, res: any) => {
   try {
     const clientId = process.env.GOPAY_CLIENT_ID;
     const clientSecret = process.env.GOPAY_CLIENT_SECRET;
-    if (!clientId || !clientSecret) return;
+    const goId = process.env.GOPAY_GOID;
+    if (!clientId || !clientSecret || !goId) return;
 
     const orderResult = await pool.query(
-      "SELECT id, status FROM orders WHERE gopay_payment_id = $1",
+      "SELECT id, status, total, gopay_payment_order_number FROM orders WHERE gopay_payment_id = $1",
       [paymentId]
     );
     if (orderResult.rows.length === 0) {
@@ -305,11 +307,22 @@ app.post("/payment/notify", async (req: any, res: any) => {
     const { GoPay } = await import("./lib/gopay.js");
     const isSandbox = process.env.GOPAY_SANDBOX === "true" || process.env.NODE_ENV !== "production";
     const gopay = new GoPay(clientId, clientSecret, isSandbox);
-    const status = await gopay.getStatus(paymentId);
+    const status = await gopay.getStatus(paymentId) as GoPayPaymentStatus;
     console.log(`[GoPay] /payment/notify order=${order.id} payment=${paymentId} state=${status?.state}`);
 
+    if (!status || typeof status !== "object" || !isGoPayPaymentForOrder(order, paymentId, status, Number(goId))) {
+      console.warn(`[GoPay] /payment/notify: refusing unverified payment for order=${order.id}`);
+      return;
+    }
+
     if (status?.state === "PAID") {
-      await pool.query("UPDATE orders SET status = 'completed' WHERE id = $1", [order.id]);
+      const completed = await pool.query(
+        `UPDATE orders SET status = 'completed'
+         WHERE id = $1 AND gopay_payment_id = $2 AND status NOT IN ('completed', 'paid')
+         RETURNING id`,
+        [order.id, paymentId]
+      );
+      if (completed.rows.length === 0) return;
       try {
         const { sendContractEmail } = await import("./email.js");
         await sendContractEmail(order.id);
@@ -346,7 +359,12 @@ app.post("/payment/notify", async (req: any, res: any) => {
         console.error("[GoPay] /payment/notify marketing hook error:", err);
       }
     } else if (status?.state === "CANCELED" || status?.state === "TIMEOUTED" || status?.state === "REFUNDED") {
-      await pool.query("UPDATE orders SET status = 'cancelled' WHERE id = $1", [order.id]);
+      await pool.query(
+        `UPDATE orders SET status = 'cancelled'
+         WHERE id = $1 AND gopay_payment_id = $2 AND status NOT IN ('completed', 'paid')
+           AND gopay_payment_creation_token IS NULL`,
+        [order.id, paymentId]
+      );
     }
   } catch (e) {
     console.error("[GoPay] /payment/notify processing error:", e);
