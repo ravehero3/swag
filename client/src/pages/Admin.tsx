@@ -10397,10 +10397,9 @@ function GopayDiagPanel() {
                             GoID: <strong>{diag.goId || "8323139649"}</strong><br />
                             Propojení: vlastní API integrace (gopay-nodejs, Node.js).<br />
                             <br />
-                            Prosím o povolení těchto return URL adres:<br />
-                            <strong>https://voodoo808.com/platba-status</strong><br />
-                            <strong>https://www.voodoo808.com/platba-status</strong><br />
-                            <strong>https://voodoo808.com/api/orders/*/notify</strong><br />
+                            Prosím o povolení této návratové URL a této notifikační URL:<br />
+                            <strong>https://voodoo808.com/payment/return</strong><br />
+                            <strong>https://voodoo808.com/payment/notify</strong><br />
                             <br />
                             Děkuji.
                           </div>
