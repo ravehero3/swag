@@ -3,6 +3,7 @@ name: Deploy
 on:
   push:
     branches: [main]
+  workflow_dispatch:
 
 jobs:
   deploy:
@@ -16,12 +17,23 @@ jobs:
           key: ${{ secrets.ORACLE_SSH_KEY }}
           script: |
             set -e
+            sudo chown -R "$(id -u):$(id -g)" ~/apps/swag 2>/dev/null || true
             cd ~/apps/swag
-            git fetch origin
+            git fetch origin main
             git reset --hard origin/main
             cd ~/apps
-            docker compose down swag --remove-orphans || true
             docker compose build swag
-            docker compose up -d swag
-            docker image prune -f
+            docker compose stop swag || true
+            docker compose rm -f swag || true
+            docker compose up -d --no-deps swag
+            docker image prune -f || true
+            echo "Verifying Swag health..."
+            for i in $(seq 1 15); do
+              if docker exec apps-swag-1 node -e "fetch('http://localhost:5000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1; then
+                echo "Swag is healthy and responding!"
+                break
+              fi
+              sleep 2
+            done
+            docker compose ps swag
             echo "Deploy complete"
