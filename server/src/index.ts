@@ -358,6 +358,14 @@ app.post("/payment/notify", async (req: any, res: any) => {
       } catch (err) {
         console.error("[GoPay] /payment/notify marketing hook error:", err);
       }
+
+      // Send deduped admin sale alerts (in-app + Resend email + ntfy phone push)
+      try {
+        const { sendSaleAlertsForOrder } = await import("./lib/saleNotifications.js");
+        await sendSaleAlertsForOrder(order.id);
+      } catch (err) {
+        console.error("[GoPay] /payment/notify sale alerts error:", err);
+      }
     } else if (status?.state === "CANCELED" || status?.state === "TIMEOUTED" || status?.state === "REFUNDED") {
       await pool.query(
         `UPDATE orders SET status = 'cancelled'
@@ -501,6 +509,8 @@ app.get("/api/admin/config-check", requireAdmin, (_req, res) => {
     { key: "R2_PUBLIC_BASE_URL",  label: "R2 Public Base URL",           group: "Cloudflare R2",required: true },
     { key: "RESEND_API_KEY",      label: "Resend API Key",               group: "Email",        required: true },
     { key: "RESEND_FROM",         label: "Resend odesílatel",            group: "Email",        required: true },
+    { key: "ADMIN_EMAIL",         label: "E-mail pro notifikace prodejů", group: "Notifikace",   required: false },
+    { key: "NTFY_TOPIC",          label: "ntfy kanál pro push na mobil", group: "Notifikace",   required: false },
     { key: "GOPAY_GOID",          label: "GoPay GoID",                   group: "Platby",       required: true },
     { key: "GOPAY_CLIENT_ID",     label: "GoPay Client ID",              group: "Platby",       required: true },
     { key: "GOPAY_CLIENT_SECRET", label: "GoPay Client Secret",          group: "Platby",       required: true },
@@ -628,6 +638,39 @@ app.get("/api/admin/diag/gopay", requireAdmin, async (_req, res) => {
     return res.json({ ...config, tokenOk: true, tokenError: null, paymentTestOk, paymentTestDetail, paymentTestUrl, allRejected, goId: goId?.slice(0, 4) + "…" + goId?.slice(-4) });
   } catch (e: any) {
     return res.json({ ...config, tokenOk: false, tokenError: e?.message || String(e), paymentTestOk: false, paymentTestDetail: null });
+  }
+});
+
+app.get("/api/admin/diag/notifications", requireAdmin, async (_req, res) => {
+  try {
+    const { resolveAdminSaleRecipients } = await import("./lib/saleNotifications.js");
+    const recipients = await resolveAdminSaleRecipients();
+    const ntfyTopic = (process.env.NTFY_TOPIC || "").trim();
+    const ntfyServer = (process.env.NTFY_SERVER || "https://ntfy.sh").trim().replace(/\/+$/, "");
+    res.json({
+      emailConfigured: !!(process.env.RESEND_API_KEY || process.env.RESEND_API) && recipients.length > 0,
+      recipients,
+      ntfyConfigured: !!ntfyTopic,
+      ntfyServer,
+      ntfyTopic,
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || "Nepodařilo se načíst stav notifikací" });
+  }
+});
+
+app.post("/api/admin/diag/notifications/test", requireAdmin, async (req: any, res) => {
+  try {
+    const { sendTestSaleNotification } = await import("./lib/saleNotifications.js");
+    let sessionEmail: string | undefined;
+    if (req.session?.userId) {
+      const u = await pool.query("SELECT email FROM users WHERE id = $1", [req.session.userId]);
+      sessionEmail = u.rows[0]?.email;
+    }
+    const result = await sendTestSaleNotification(sessionEmail);
+    res.json(result);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || "Nepodařilo se odeslat testovací notifikaci" });
   }
 });
 

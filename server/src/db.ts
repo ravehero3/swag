@@ -295,6 +295,7 @@ export async function initDatabase() {
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS gopay_payment_order_number TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS gopay_payment_creation_token TEXT;
       ALTER TABLE orders ADD COLUMN IF NOT EXISTS gopay_payment_creation_order_number TEXT;
+      ALTER TABLE orders ADD COLUMN IF NOT EXISTS admin_sale_notified_at TIMESTAMP;
       ALTER TABLE license_types ADD COLUMN IF NOT EXISTS contract_template TEXT;
       ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url VARCHAR(500);
       ALTER TABLE users ADD COLUMN IF NOT EXISTS username VARCHAR(50);

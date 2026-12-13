@@ -9,6 +9,7 @@ import {
 } from "../lib/contracts.js";
 import { calculateOrderTotal, orderQualifiesForLicence } from "../lib/pricing.js";
 import { onOrderCompleted, onFreebieDownloaded } from "../lib/marketing/hooks.js";
+import { sendSaleAlertsForOrder } from "../lib/saleNotifications.js";
 import {
   createReservedPayment,
   getExistingPaymentAction,
@@ -83,8 +84,8 @@ async function notifyOrderCompletedForMarketing(orderId: number): Promise<void> 
     if (Number(order.total) <= 0) return; // $0 orders are freebies, handled by onFreebieDownloaded via claim-free
     const items: any[] = Array.isArray(order.items) ? order.items : [];
     await onOrderCompleted({ orderId, email: order.email, userId: order.user_id, items, marketingConsent: !!order.marketing_consent });
-    // Notify admin about the purchase
-    await notifyPurchase(order.email, items, Number(order.total), orderId);
+    // Record in-app bell notification + email receipt + ntfy phone push (deduped)
+    await sendSaleAlertsForOrder(orderId);
   } catch (e) {
     console.error(`[Marketing] notifyOrderCompletedForMarketing failed for order ${orderId}:`, e);
   }

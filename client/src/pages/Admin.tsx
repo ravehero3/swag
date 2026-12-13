@@ -10249,6 +10249,127 @@ function GoogleOAuthDiagPanel() {
   );
 }
 
+function SaleNotificationsDiagPanel() {
+  const [info, setInfo] = useState<{
+    emailConfigured: boolean;
+    recipients: string[];
+    ntfyConfigured: boolean;
+    ntfyServer: string;
+    ntfyTopic: string;
+  } | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    emailOk: boolean;
+    emailError: string | null;
+    ntfyOk: boolean;
+    ntfyError: string | null;
+  } | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    fetch("/api/admin/diag/notifications", { credentials: "include" })
+      .then((r) => r.json())
+      .then((data) => { setInfo(data); setLoading(false); })
+      .catch(() => { setInfo(null); setLoading(false); });
+  }, []);
+
+  const sendTest = async () => {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const r = await fetch("/api/admin/diag/notifications/test", {
+        method: "POST",
+        credentials: "include",
+      });
+      setTestResult(await r.json());
+    } catch {
+      setTestResult({ emailOk: false, emailError: "Chyba sítě", ntfyOk: false, ntfyError: "Chyba sítě" });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const copyTopic = () => {
+    if (!info?.ntfyTopic) return;
+    navigator.clipboard?.writeText(info.ntfyTopic).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
+    }).catch(() => {});
+  };
+
+  return (
+    <div style={{ marginBottom: "32px" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "12px" }}>
+        <div style={{ fontSize: "11px", color: "#444", textTransform: "uppercase", letterSpacing: "0.1em" }}>
+          Notifikace prodejů (E-mail + iPhone ntfy push)
+        </div>
+        <button
+          className="btn btn-admin"
+          onClick={sendTest}
+          disabled={testing || loading}
+          style={{ fontSize: "12px" }}
+        >
+          {testing ? "Odesílám…" : "▶ Odeslat testovací notifikaci"}
+        </button>
+      </div>
+
+      <div style={{ border: "1px solid #222", borderRadius: "6px", padding: "16px", fontSize: "12px", color: DESIGN_SYSTEM.colors.textSecondary }}>
+        {loading && <div style={{ color: "#555" }}>Načítám nastavení notifikací…</div>}
+        {!loading && info && (
+          <div style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+            <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #1a1a1a", paddingBottom: "8px" }}>
+              <span style={{ color: "#777" }}>E-mail při prodeji (Resend)</span>
+              <span style={{ color: info.emailConfigured ? DESIGN_SYSTEM.colors.success : "#e55", fontFamily: "monospace" }}>
+                {info.emailConfigured ? `✓ AKTIVNÍ (${info.recipients.join(", ")})` : "✗ CHYBÍ PŘÍJEMCE NEBO RESEND KEY"}
+              </span>
+            </div>
+            <div style={{ display: "flex", justifyContent: "space-between", borderBottom: "1px solid #1a1a1a", paddingBottom: "8px", gap: "12px", alignItems: "center" }}>
+              <span style={{ color: "#777" }}>Push na telefon (ntfy)</span>
+              <span style={{ color: info.ntfyConfigured ? DESIGN_SYSTEM.colors.success : "#f5a623", fontFamily: "monospace" }}>
+                {info.ntfyConfigured ? "✓ AKTIVNÍ" : "✗ NENÍ NASTAVENO (NTFY_TOPIC)"}
+              </span>
+            </div>
+            {info.ntfyConfigured && (
+              <div style={{ background: "#111", border: "1px solid #222", borderRadius: "4px", padding: "10px 12px", lineHeight: 1.7 }}>
+                <div style={{ color: "#888", marginBottom: "6px" }}>
+                  Pro zapnutí push notifikací na iPhone / Androidu nainstaluj bezplatnou aplikaci <strong>ntfy</strong>, klepni na <strong>+</strong> a zadej tento soukromý kanál:
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
+                  <code style={{ background: "#000", border: "1px solid #333", padding: "4px 8px", borderRadius: "4px", color: "#fff", fontSize: "12px" }}>
+                    {info.ntfyTopic}
+                  </code>
+                  <button
+                    type="button"
+                    className="btn btn-admin"
+                    onClick={copyTopic}
+                    style={{ fontSize: "11px", padding: "4px 10px" }}
+                  >
+                    {copied ? "✓ Zkopírováno" : "Kopírovat"}
+                  </button>
+                </div>
+              </div>
+            )}
+            {testResult && (
+              <div style={{
+                padding: "10px 12px",
+                borderRadius: "4px",
+                background: testResult.emailOk || testResult.ntfyOk ? "#0a1f0a" : "#1f0a0a",
+                border: `1px solid ${testResult.emailOk || testResult.ntfyOk ? "#1a4d1a" : "#4d1a1a"}`,
+                fontFamily: "monospace",
+                fontSize: "12px",
+              }}>
+                <div>E-mail: {testResult.emailOk ? "✓ Odeslán" : `✗ ${testResult.emailError}`}</div>
+                <div>ntfy Push: {testResult.ntfyOk ? "✓ Odeslán" : `✗ ${testResult.ntfyError}`}</div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function GopayDiagPanel() {
   const [diag, setDiag] = useState<GopayDiag | null>(null);
   const [loading, setLoading] = useState(false);
@@ -10538,6 +10659,8 @@ function KonfiguraceTab() {
       <GoogleOAuthDiagPanel />
 
       <GopayDiagPanel />
+
+      <SaleNotificationsDiagPanel />
 
       {loading && <p style={{ color: "#555" }}>Načítám…</p>}
       {error && <p style={{ color: "#e55" }}>{error}</p>}
