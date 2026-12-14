@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { pool } from "../db.js";
 import { notifyLike } from "../lib/notificationHelpers.js";
+import { withClientKitArtworkUrls } from "../lib/kitArtworkUrl.js";
 
 const router = Router();
 
@@ -23,7 +24,12 @@ router.get("/", async (req, res) => {
        ORDER BY si.created_at DESC`,
       [req.session.userId]
     );
-    res.json(result.rows);
+    res.json(
+      result.rows.map((row: any) => ({
+        ...row,
+        item_data: row.item_data ? withClientKitArtworkUrls(row.item_data) : row.item_data,
+      }))
+    );
   } catch (error) {
     console.error("Error fetching saved items:", error);
     res.status(500).json({ error: "Failed to fetch saved items" });

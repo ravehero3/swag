@@ -5,6 +5,7 @@ import fs from "fs";
 import crypto from "crypto";
 import sharp from "sharp";
 import { requireAdmin } from "../middleware/auth.js";
+import { toClientKitArtworkUrl } from "../lib/kitArtworkUrl.js";
 
 const router = Router();
 const KIT_ARTWORKS_DIR = path.join(process.cwd(), "public/kit-artworks");
@@ -43,7 +44,7 @@ router.get("/", requireAdmin, (_req: Request, res: Response) => {
         const stats = fs.statSync(path.join(KIT_ARTWORKS_DIR, filename));
         return {
           filename,
-          url: `/kit-artworks/${filename}`,
+          url: toClientKitArtworkUrl(`/kit-artworks/${filename}`),
           size: stats.size,
           modified: stats.mtime.toISOString(),
         };
@@ -72,7 +73,7 @@ async function processAndSave(file: Express.Multer.File): Promise<{ filename: st
     .webp({ quality: 85 })
     .toFile(dest);
   
-  return { filename, url: `/kit-artworks/${filename}` };
+  return { filename, url: toClientKitArtworkUrl(`/kit-artworks/${filename}`) };
 }
 
 router.post("/upload", requireAdmin, upload.single("file"), async (req: Request, res: Response) => {

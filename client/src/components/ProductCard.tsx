@@ -1,4 +1,5 @@
 import React from 'react';
+import { normalizeArtworkUrl } from '../lib/artworkUrl.js';
 
 interface ProductCardProps {
   id: string | number;
@@ -158,7 +159,7 @@ export default function ProductCard({
         }}
       >
         <img
-          src={images[0] || "/uploads/artwork/metallic-logo.png"}
+          src={normalizeArtworkUrl(images[0]) || "/uploads/artwork/metallic-logo.png"}
           alt={name}
           referrerPolicy="no-referrer"
           decoding="async"

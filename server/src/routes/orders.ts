@@ -10,6 +10,7 @@ import {
 import { calculateOrderTotal, orderQualifiesForLicence } from "../lib/pricing.js";
 import { onOrderCompleted, onFreebieDownloaded } from "../lib/marketing/hooks.js";
 import { sendSaleAlertsForOrder } from "../lib/saleNotifications.js";
+import { toClientKitArtworkUrl } from "../lib/kitArtworkUrl.js";
 import {
   createReservedPayment,
   getExistingPaymentAction,
@@ -242,7 +243,7 @@ router.get("/my", requireAuth, async (req: Request, res: Response) => {
               orderQualifiesForLicence(o) && isContractEligibleItem(it);
             return {
               ...it,
-              artwork_url: product?.artwork_url || it.artwork_url || null,
+              artwork_url: toClientKitArtworkUrl(product?.artwork_url || it.artwork_url || "") || null,
               downloadUrl,
               trackoutDownloadUrl,
               contractAvailable,

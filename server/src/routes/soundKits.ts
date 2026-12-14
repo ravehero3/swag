@@ -3,6 +3,7 @@ import { pool } from "../db.js";
 import { requireAdmin, requireAuth } from "../middleware/auth.js";
 import { generateDownloadUrl, STORAGE_BUCKETS, deleteStorageFile } from "../lib/storage.js";
 import { computeWaveformFromUrl } from "../lib/waveform.js";
+import { stripKitArtworkCacheVersion, withClientKitArtworkUrls } from "../lib/kitArtworkUrl.js";
 
 const router = Router();
 
@@ -37,7 +38,7 @@ router.get("/", async (_req: Request, res: Response) => {
       "SELECT id, title, description, type, price, is_free, number_of_sounds, tags, COALESCE(NULLIF(preview_url, ''), preview_urls[1]) AS preview_url, preview_urls, file_url, artwork_url, legal_info, author_info, is_published, order_index, waveform_data, created_at FROM sound_kits WHERE is_published = true ORDER BY order_index ASC, created_at DESC"
     );
     res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-    res.json(result.rows);
+    res.json(result.rows.map(withClientKitArtworkUrls));
   } catch (error) {
     console.error("Error fetching sound kits:", error);
     res.status(500).json({ error: "Chyba při načítání zvukových kitů" });
@@ -47,7 +48,7 @@ router.get("/", async (_req: Request, res: Response) => {
 router.get("/all", requireAdmin, async (_req: Request, res: Response) => {
   try {
     const result = await pool.query("SELECT *, COALESCE(NULLIF(preview_url, ''), preview_urls[1]) AS preview_url FROM sound_kits ORDER BY order_index ASC, created_at DESC");
-    res.json(result.rows);
+    res.json(result.rows.map(withClientKitArtworkUrls));
   } catch (error) {
     res.status(500).json({ error: "Chyba při načítání zvukových kitů" });
   }
@@ -74,7 +75,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Kit nenalezen" });
     }
-    res.json(result.rows[0]);
+    res.json(withClientKitArtworkUrls(result.rows[0]));
   } catch (error) {
     res.status(500).json({ error: "Chyba při načítání kitu" });
   }
@@ -87,6 +88,10 @@ router.post("/", requireAdmin, async (req: Request, res: Response) => {
       tags, previewUrl, previewUrls, previewLabels, fileUrl, artworkUrl, extraArtworkUrls, legalInfo, authorInfo, isPublished 
     } = req.body;
     const normalizedPreviewUrls = normalizePreviewUrls(previewUrl, previewUrls);
+    const storedArtworkUrl = stripKitArtworkCacheVersion(artworkUrl);
+    const storedExtraArtworkUrls = Array.isArray(extraArtworkUrls)
+      ? extraArtworkUrls.map((u: unknown) => (typeof u === "string" ? stripKitArtworkCacheVersion(u) : u))
+      : [];
     
     const result = await pool.query(
       `INSERT INTO sound_kits (title, description, type, price, is_free, number_of_sounds, 
@@ -94,10 +99,10 @@ router.post("/", requireAdmin, async (req: Request, res: Response) => {
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
       [title, description, type, price || 0, isFree || false, numberOfSounds || 0, 
        tags || [], normalizedPreviewUrls[0] || null, normalizedPreviewUrls, previewLabels || [],
-       fileUrl, artworkUrl, Array.isArray(extraArtworkUrls) ? extraArtworkUrls : [], legalInfo, authorInfo, isPublished || false]
+       fileUrl, storedArtworkUrl, storedExtraArtworkUrls, legalInfo, authorInfo, isPublished || false]
     );
     const kit = result.rows[0];
-    res.json(kit);
+    res.json(withClientKitArtworkUrls(kit));
     if (kit.id && normalizedPreviewUrls[0]) {
       triggerKitWaveformComputation(kit.id, normalizedPreviewUrls[0]).catch(() => {});
     }
@@ -114,6 +119,10 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
       tags, previewUrl, previewUrls, previewLabels, fileUrl, artworkUrl, extraArtworkUrls, legalInfo, authorInfo, isPublished 
     } = req.body;
     const normalizedPreviewUrls = normalizePreviewUrls(previewUrl, previewUrls);
+    const storedArtworkUrl = stripKitArtworkCacheVersion(artworkUrl);
+    const storedExtraArtworkUrls = Array.isArray(extraArtworkUrls)
+      ? extraArtworkUrls.map((u: unknown) => (typeof u === "string" ? stripKitArtworkCacheVersion(u) : u))
+      : [];
     
     const result = await pool.query(
       `UPDATE sound_kits SET title = $1, description = $2, type = $3, price = $4, 
@@ -123,10 +132,10 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
        WHERE id = $17 RETURNING *`,
       [title, description, type, price, isFree, numberOfSounds, tags, 
        normalizedPreviewUrls[0] || null, normalizedPreviewUrls, previewLabels || [],
-       fileUrl, artworkUrl, Array.isArray(extraArtworkUrls) ? extraArtworkUrls : [], legalInfo, authorInfo, isPublished, req.params.id, normalizedPreviewUrls[0] || null]
+       fileUrl, storedArtworkUrl, storedExtraArtworkUrls, legalInfo, authorInfo, isPublished, req.params.id, normalizedPreviewUrls[0] || null]
     );
     const kit = result.rows[0];
-    res.json(kit);
+    res.json(withClientKitArtworkUrls(kit));
     if (kit?.id && normalizedPreviewUrls[0]) {
       triggerKitWaveformComputation(kit.id, normalizedPreviewUrls[0]).catch(() => {});
     }

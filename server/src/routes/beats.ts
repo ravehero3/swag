@@ -4,6 +4,7 @@ import { requireAdmin, requireAuth } from "../middleware/auth.js";
 import { generateDownloadUrl, STORAGE_BUCKETS, deleteStorageFile } from "../lib/storage.js";
 import { computeWaveformFromUrl } from "../lib/waveform.js";
 import { analyzeAudio } from "../lib/audioAnalysis.js";
+import { stripKitArtworkCacheVersion, withClientKitArtworkUrls } from "../lib/kitArtworkUrl.js";
 
 async function triggerWaveformComputation(beatId: number, previewUrl: string) {
   try {
@@ -40,7 +41,7 @@ router.get("/", async (req: Request, res: Response) => {
     query += " ORDER BY order_index ASC NULLS LAST, created_at DESC, id DESC";
     const result = await pool.query(query, params);
     res.set("Cache-Control", "no-store, no-cache, must-revalidate");
-    res.json(result.rows);
+    res.json(result.rows.map(withClientKitArtworkUrls));
   } catch (error) {
     res.status(500).json({ error: "Chyba při načítání beatů" });
   }
@@ -53,7 +54,7 @@ router.get("/highlighted", async (_req: Request, res: Response) => {
     );
     // No caching — highlighted status must always be fresh so admin changes are visible immediately
     res.set("Cache-Control", "no-cache, no-store, must-revalidate");
-    res.json(result.rows[0] || null);
+    res.json(result.rows[0] ? withClientKitArtworkUrls(result.rows[0]) : null);
   } catch (error) {
     res.status(500).json({ error: "Chyba při načítání zvýrazněného beatu" });
   }
@@ -78,7 +79,7 @@ router.put("/reorder", requireAdmin, async (req: Request, res: Response) => {
 router.get("/all", requireAdmin, async (_req: Request, res: Response) => {
   try {
     const result = await pool.query("SELECT * FROM beats ORDER BY order_index ASC NULLS LAST, created_at DESC");
-    res.json(result.rows);
+    res.json(result.rows.map(withClientKitArtworkUrls));
   } catch (error) {
     res.status(500).json({ error: "Chyba při načítání beatů" });
   }
@@ -155,7 +156,7 @@ router.get("/:id", async (req: Request, res: Response) => {
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "Beat nenalezen" });
     }
-    res.json(result.rows[0]);
+    res.json(withClientKitArtworkUrls(result.rows[0]));
   } catch (error) {
     res.status(500).json({ error: "Chyba při načítání beatu" });
   }
@@ -194,13 +195,14 @@ router.post("/", requireAdmin, async (req: Request, res: Response) => {
     }
     
     const beatTags = Array.isArray(tags) ? tags.slice(0, 3) : [];
+    const storedArtworkUrl = stripKitArtworkCacheVersion(artworkUrl);
     const result = await pool.query(
       `INSERT INTO beats (title, artist, bpm, key, price, preview_url, file_url, artwork_url, trackout_url, tags, is_published, is_highlighted)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
-      [title, artist || "VOODOO808", bpm, key, price, previewUrl, fileUrl, artworkUrl, trackoutUrl || null, beatTags, isPublished || false, isHighlighted || false]
+      [title, artist || "VOODOO808", bpm, key, price, previewUrl, fileUrl, storedArtworkUrl, trackoutUrl || null, beatTags, isPublished || false, isHighlighted || false]
     );
     const beat = result.rows[0];
-    res.json(beat);
+    res.json(withClientKitArtworkUrls(beat));
     if (beat.id && previewUrl) {
       triggerWaveformComputation(beat.id, previewUrl).catch(() => {});
     }
@@ -219,6 +221,7 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
     }
     
     const beatTags = Array.isArray(tags) ? tags.slice(0, 3) : [];
+    const storedArtworkUrl = stripKitArtworkCacheVersion(artworkUrl);
     // $14 is previewUrl again — avoids PostgreSQL "inconsistent types" error when $6
     // appears in both a SET position and a CASE comparison in the same query.
     const result = await pool.query(
@@ -226,10 +229,10 @@ router.put("/:id", requireAdmin, async (req: Request, res: Response) => {
        preview_url = $6, file_url = $7, artwork_url = $8, trackout_url = $9, tags = $10, is_published = $11, is_highlighted = $12,
        waveform_data = CASE WHEN $14::varchar IS DISTINCT FROM preview_url THEN NULL ELSE waveform_data END
        WHERE id = $13 RETURNING *`,
-      [title, artist, bpm, key, price, previewUrl, fileUrl, artworkUrl, trackoutUrl || null, beatTags, isPublished, isHighlighted, req.params.id, previewUrl]
+      [title, artist, bpm, key, price, previewUrl, fileUrl, storedArtworkUrl, trackoutUrl || null, beatTags, isPublished, isHighlighted, req.params.id, previewUrl]
     );
     const beat = result.rows[0];
-    res.json(beat);
+    res.json(withClientKitArtworkUrls(beat));
     if (beat.id && previewUrl) {
       triggerWaveformComputation(beat.id, previewUrl).catch(() => {});
     }
@@ -306,13 +309,14 @@ router.post("/bulk-create", requireAdmin, async (req: Request, res: Response) =>
     for (const b of beats) {
       const { title, artist, bpm, key, price, previewUrl, fileUrl, artworkUrl, tags, isPublished } = b;
       const beatTags = Array.isArray(tags) ? tags.slice(0, 3) : [];
+      const storedArtworkUrl = stripKitArtworkCacheVersion(artworkUrl || null);
       const result = await pool.query(
         `INSERT INTO beats (title, artist, bpm, key, price, preview_url, file_url, artwork_url, tags, is_published, is_highlighted)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, false) RETURNING *`,
-        [title, artist || "VOODOO808", bpm || null, key || null, price || 0, previewUrl || null, fileUrl || null, artworkUrl || null, beatTags, isPublished ?? false]
+        [title, artist || "VOODOO808", bpm || null, key || null, price || 0, previewUrl || null, fileUrl || null, storedArtworkUrl, beatTags, isPublished ?? false]
       );
       const beat = result.rows[0];
-      results.push(beat);
+      results.push(withClientKitArtworkUrls(beat));
       if (beat.id && previewUrl) {
         triggerWaveformComputation(beat.id, previewUrl).catch(() => {});
       }
@@ -335,15 +339,17 @@ router.post("/publish-from-folder", requireAdmin, async (req: Request, res: Resp
     
     const beatTags = Array.isArray(tags) ? tags.slice(0, 3) : [];
     
+    const storedArtworkUrl = stripKitArtworkCacheVersion(artworkUrl || null);
+
     // Create new beat with is_published = true
     const result = await pool.query(
       `INSERT INTO beats (title, artist, bpm, key, price, preview_url, file_url, artwork_url, tags, is_published, is_highlighted)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, false) RETURNING *`,
-      [title, "VOODOO808", bpm || null, key || null, 0, previewUrl, fileUrl || null, artworkUrl || null, beatTags]
+      [title, "VOODOO808", bpm || null, key || null, 0, previewUrl, fileUrl || null, storedArtworkUrl, beatTags]
     );
     
     const beat = result.rows[0];
-    res.json(beat);
+    res.json(withClientKitArtworkUrls(beat));
     
     // Trigger waveform computation in background
     if (beat.id && previewUrl) {

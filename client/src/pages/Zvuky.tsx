@@ -3,6 +3,7 @@ import { useApp } from "../App.js";
 import { useLocation } from "wouter";
 import ProductsGrid from "../components/ProductsGrid.js";
 import { preloadWaveform, seedWaveformCache } from "../lib/waveformCache.js";
+import { normalizeArtworkUrl } from "../lib/artworkUrl.js";
 
 interface SoundKit {
   id: number;
@@ -47,7 +48,7 @@ function prefetchKits(): Promise<SoundKit[]> {
           // Preload artwork image into browser cache
           if (kit.artwork_url) {
             const img = new Image();
-            img.src = kit.artwork_url;
+            img.src = normalizeArtworkUrl(kit.artwork_url);
           }
           const url = (Array.isArray(kit.preview_urls) && kit.preview_urls[0]) || kit.preview_url;
           if (!url) return;

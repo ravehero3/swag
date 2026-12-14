@@ -19,6 +19,7 @@ import beatFilesRoutes from "./routes/beatFiles.js";
 import marketingRoutes from "./routes/marketing.js";
 import resendWebhookRoutes from "./routes/resendWebhook.js";
 import notificationsRoutes from "./routes/notifications.js";
+import { toClientKitArtworkUrl } from "./lib/kitArtworkUrl.js";
 import { requireAuth, requireAdmin } from "./middleware/auth.js";
 import bcrypt from "bcryptjs";
 import { configureBucketCors, STORAGE_BUCKETS } from "./lib/storage.js";
@@ -137,10 +138,18 @@ app.use((req: any, _res: any, next: any) => {
 app.use(passport.initialize());
 app.use(passport.session());
 
-app.use("/uploads", (_req: any, res: any, next: any) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  next();
-}, express.static(path.join(rootDir, "public/uploads")));
+app.use(
+  "/uploads",
+  express.static(path.join(rootDir, "public/uploads"), {
+    setHeaders: (res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+    },
+  })
+);
+app.use("/uploads", (_req: any, res: any) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.status(404).json({ error: "Soubor nenalezen" });
+});
 app.use(express.static(path.join(rootDir, "public")));
 
 app.use("/api/auth", authRoutes);
@@ -149,11 +158,19 @@ app.use("/api/beats", beatsRoutes);
 app.use("/api/sound-kits", soundKitsRoutes);
 app.use("/api/orders", ordersRoutes);
 app.use("/api/upload", uploadRoutes);
-app.use("/kit-artworks", (_req: any, res: any, next: any) => {
-  res.setHeader("Access-Control-Allow-Origin", "*");
-  res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
-  next();
-}, express.static(path.join(rootDir, "public/kit-artworks")));
+app.use(
+  "/kit-artworks",
+  express.static(path.join(rootDir, "public/kit-artworks"), {
+    setHeaders: (res) => {
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Cache-Control", "public, max-age=86400");
+    },
+  })
+);
+app.use("/kit-artworks", (_req: any, res: any) => {
+  res.setHeader("Cache-Control", "no-store");
+  res.status(404).json({ error: "Obrázek nenalezen" });
+});
 app.use("/api/kit-artworks", kitArtworksRoutes);
 app.use("/api/beat-files", beatFilesRoutes);
 app.use("/api/marketing", marketingRoutes);
@@ -1039,7 +1056,7 @@ app.get("/produkt/:type/:id", async (req: any, res: any) => {
             const b = r.rows[0];
             title = `${b.title} – VOODOO808`;
             description = [b.artist && b.artist !== "VOODOO808" ? b.artist : null, b.bpm ? `${b.bpm} BPM` : null, b.key || null].filter(Boolean).join(" · ") || description;
-            image = b.artwork_url || "";
+            image = toClientKitArtworkUrl(b.artwork_url || "");
           }
         } else {
           const r = await pool.query("SELECT title, type, artwork_url FROM sound_kits WHERE id = $1 AND is_published = true", [numericId]);
@@ -1047,7 +1064,7 @@ app.get("/produkt/:type/:id", async (req: any, res: any) => {
             const k = r.rows[0];
             title = `${k.title} – VOODOO808`;
             description = `Prémiový ${k.type?.replace(/_/g, " ") || "sound kit"} ke stažení.`;
-            image = k.artwork_url || "";
+            image = toClientKitArtworkUrl(k.artwork_url || "");
           }
         }
       } catch (_dbErr) { /* fall through to defaults */ }
@@ -1145,7 +1162,7 @@ app.get("/api/admin/analytics", requireAdmin, async (_req: any, res: any) => {
 // JSON error handler — ensures API routes always return JSON, never HTML
 app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
   console.error("Express error on", req.method, req.path, ":", err.message);
-  if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) {
+  if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/') || req.path.startsWith('/kit-artworks/')) {
     return res.status(err.status || 500).json({
       error: err.message || "Chyba serveru",
     });
@@ -1268,7 +1285,8 @@ async function startServer() {
     app.use(express.static(publicPath));
 
     app.get("*", (req, res, next) => {
-      if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/')) {
+      if (req.path.startsWith('/api/') || req.path.startsWith('/uploads/') || req.path.startsWith('/kit-artworks/')) {
+        res.setHeader("Cache-Control", "no-store");
         return res.status(404).json({ error: "API endpoint nenalezen" });
       }
       res.sendFile(path.join(publicPath, "index.html"));

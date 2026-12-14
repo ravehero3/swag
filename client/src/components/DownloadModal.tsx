@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { useLocation } from "wouter";
+import { normalizeArtworkUrl } from "../lib/artworkUrl.js";
 
 interface Item {
   id: number;
@@ -89,7 +90,7 @@ function DownloadModal({ item, isOpen, onClose, user }: DownloadModalProps) {
           aspectRatio: "1",
           borderRadius: "4px",
           overflow: "hidden",
-          backgroundImage: `url(${item.artwork_url || "/uploads/artwork/metallic-logo.png"})`,
+          backgroundImage: `url(${normalizeArtworkUrl(item.artwork_url) || "/uploads/artwork/metallic-logo.png"})`,
           backgroundSize: "cover",
           backgroundPosition: "center",
           display: "flex",

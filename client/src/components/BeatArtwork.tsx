@@ -1,4 +1,5 @@
 import { useApp } from "../App.js";
+import { normalizeArtworkUrl } from "../lib/artworkUrl.js";
 
 // Site-wide artwork configuration. Stored as a single JSON blob in the
 // `settings` table under key `artwork_config`. Loaded once into AppContext
@@ -131,7 +132,7 @@ export function BeatArtwork({
   const { settings } = useApp() as { settings: Record<string, string> };
   const config = configOverride || parseArtworkConfig(settings?.artwork_config);
 
-  const src = artworkUrl || config.defaultArtworkUrl || DEFAULT_ARTWORK_FALLBACK;
+  const src = normalizeArtworkUrl(artworkUrl || config.defaultArtworkUrl || DEFAULT_ARTWORK_FALLBACK);
   const filterString = applyEffects ? buildFilterString(config.filter) : "";
   const showOverlay = applyEffects && config.overlay.enabled && config.overlay.opacity > 0;
 

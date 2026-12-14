@@ -1,6 +1,7 @@
 import { useApp } from "../App.js";
 import { useEffect, useState } from "react";
 import { BeatArtwork } from "./BeatArtwork.js";
+import { normalizeArtworkUrl } from "../lib/artworkUrl.js";
 
 interface CartItem {
   productId: number;
@@ -246,7 +247,7 @@ function CartModal({ isOpen, onClose }: CartModalProps) {
                     >
                       <div style={{ width: "80px", height: "80px", flexShrink: 0, borderRadius: "2px", overflow: "hidden", background: "#050505" }}>
                         <img
-                          src={item.artworkUrl || item.images?.[0] || "/uploads/artwork/metallic-logo.png"}
+                          src={normalizeArtworkUrl(item.artworkUrl || item.images?.[0]) || "/uploads/artwork/metallic-logo.png"}
                           alt={item.title || item.name}
                           onError={(e) => { (e.currentTarget as HTMLImageElement).src = "/uploads/artwork/metallic-logo.png"; }}
                           style={{ width: "100%", height: "100%", objectFit: "cover", objectPosition: "center", display: "block" }}
